@@ -97,6 +97,8 @@ label{font-size:11px;color:var(--text-dim);text-transform:uppercase;letter-spaci
     <div class="sep"></div>
     <button id="btn-rec" disabled style="color:var(--danger)">● REC</button>
     <button id="btn-undo" disabled>Undo Take</button>
+    <button id="btn-del-sel" disabled class="danger" title="Delete selected note">Delete Note</button>
+    <button id="btn-clear-all" class="danger" title="Erase all notes">Clear All</button>
     <button id="btn-snap" title="Toggle beat snapping">Snap</button>
     <div class="sep"></div>
     <div class="group">
@@ -179,7 +181,7 @@ label{font-size:11px;color:var(--text-dim);text-transform:uppercase;letter-spaci
     <span id="rec-ind" class="hidden" style="color:var(--danger);font-weight:700">● RECORDING</span>
     <span id="speed-ind" style="color:var(--chrome)">1x</span>
     <span id="sel-ind" class="hidden" style="color:var(--warn)">NOTE SELECTED &mdash; Delete to remove</span>
-    <span style="margin-left:auto;color:var(--text-dim)">A/S/D = Drums | Click note = select | Del = remove</span>
+    <span style="margin-left:auto;color:var(--text-dim)">A/S/D = Drums | Click = select | Right-click = delete | Del = remove</span>
   </div>
 </div>
 
@@ -887,6 +889,7 @@ function updateStatusBar() {
   $('speed-ind').textContent = state.playbackRate + 'x';
   const hasSel = state.selectedNoteIdx >= 0 || state.selectedDjIdx >= 0;
   $('sel-ind').classList.toggle('hidden', !hasSel);
+  $('btn-del-sel').disabled = !hasSel;
 }
 
 function tick() {
@@ -958,15 +961,26 @@ $('btn-import').onclick = () => $('import-input').click();
 $('import-input').onchange = async (e) => {
   const file = e.target.files[0];
   if (!file) return;
-  const text = await file.text();
-  const data = JSON.parse(text);
-  if (data.bpm) { state.bpm = data.bpm; $('inp-bpm').value = data.bpm; }
-  if (data.downbeatOffset != null) { state.downbeatOffset = data.downbeatOffset; $('inp-offset').value = data.downbeatOffset; }
-  if (data.drumNotes) state.drumNotes = data.drumNotes;
-  if (data.djPaths) state.djPaths = data.djPaths;
-  if (data.storyEvents) state.storyEvents = data.storyEvents;
-  renderEventList();
-  drawAll();
+  try {
+    const text = await file.text();
+    const data = JSON.parse(text);
+    if (data.bpm) { state.bpm = data.bpm; $('inp-bpm').value = data.bpm; }
+    if (data.downbeatOffset != null) { state.downbeatOffset = data.downbeatOffset; $('inp-offset').value = data.downbeatOffset; }
+    if (data.drumNotes) state.drumNotes = data.drumNotes;
+    if (data.djPaths) state.djPaths = data.djPaths;
+    if (data.storyEvents) state.storyEvents = data.storyEvents;
+    if (data.fileName) state.fileName = data.fileName;
+    state.selectedNoteIdx = -1;
+    state.selectedDjIdx = -1;
+    state.selectedEventIdx = -1;
+    renderEventList();
+    drawAll();
+    const summary = `Imported: ${state.drumNotes.length} drum notes, ${state.djPaths.length} DJ paths, ${state.storyEvents.length} story events`;
+    $('info-panel').textContent = state.fileName ? `${state.fileName} | ${summary}` : summary;
+    alert(summary);
+  } catch (err) {
+    alert('Failed to import: ' + err.message);
+  }
   $('import-input').value = '';
 };
 
@@ -987,6 +1001,7 @@ Ctrl+Scrl Zoom
 Shift+Click  Set loop end
 Alt+Click    Set loop start
 Click note   Select it
+Right-click  Instantly delete note under cursor
 Delete       Remove selected note/path
 Delete       (or notes in loop region)</pre>
     <p><b>Speed:</b> Use the speed buttons (0.25x to 1.5x) to slow down or speed up playback for precise charting.</p>
@@ -996,6 +1011,92 @@ Delete       (or notes in loop region)</pre>
   document.body.appendChild(overlay);
   overlay.addEventListener('click', (e) => { if (e.target === overlay) overlay.remove(); });
 };
+
+// Delete selected note button
+$('btn-del-sel').onclick = () => {
+  if (state.selectedNoteIdx >= 0) {
+    state.drumNotes.splice(state.selectedNoteIdx, 1);
+    state.selectedNoteIdx = -1;
+    drawAll();
+  } else if (state.selectedDjIdx >= 0) {
+    state.djPaths.splice(state.selectedDjIdx, 1);
+    state.selectedDjIdx = -1;
+    drawAll();
+  }
+};
+
+// Clear all notes
+$('btn-clear-all').onclick = () => {
+  if (!state.drumNotes.length && !state.djPaths.length) return;
+  if (!confirm('Erase ALL drum notes and DJ paths?')) return;
+  state.undoStack.push({
+    drums: JSON.parse(JSON.stringify(state.drumNotes)),
+    dj: JSON.parse(JSON.stringify(state.djPaths)),
+    events: JSON.parse(JSON.stringify(state.storyEvents))
+  });
+  state.drumNotes = [];
+  state.djPaths = [];
+  state.selectedNoteIdx = -1;
+  state.selectedDjIdx = -1;
+  $('btn-undo').disabled = false;
+  drawAll();
+};
+
+// Right-click to instantly delete a note
+lnCanvas.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  const rect = lnCanvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  const w = rect.width;
+  const h = rect.height;
+  const viewStart = state.scrollX;
+  const viewDur = state.duration / state.zoom;
+
+  const djVisible = state.mode === 'dj' || state.mode === 'both';
+  const drumVisible = state.mode === 'drums' || state.mode === 'both';
+  const djH = djVisible ? 80 : 0;
+  const drumH = h - djH;
+
+  if (drumVisible && my < drumH) {
+    const laneH = drumH / 3;
+    const clickLane = Math.floor(my / laneH);
+    const laneKeys = ['A','S','D'];
+    const clickKey = laneKeys[clickLane];
+    let bestIdx = -1, bestDist = 12;
+    state.drumNotes.forEach((note, i) => {
+      if (note.key !== clickKey) return;
+      const nx = (note.time - viewStart) / viewDur * w;
+      const dist = Math.abs(nx - mx);
+      if (dist < bestDist) { bestDist = dist; bestIdx = i; }
+    });
+    if (bestIdx >= 0) {
+      state.drumNotes.splice(bestIdx, 1);
+      state.selectedNoteIdx = -1;
+      drawAll();
+      return;
+    }
+  }
+
+  if (djVisible && my >= drumH) {
+    let bestIdx = -1, bestDist = 20;
+    state.djPaths.forEach((path, pi) => {
+      const pts = smoothDjPath(path.points, state.smoothAmount);
+      pts.forEach(pt => {
+        const px2 = (pt.time - viewStart) / viewDur * w;
+        const py = drumH + (1 - pt.x) * djH;
+        const dist = Math.hypot(px2 - mx, py - my);
+        if (dist < bestDist) { bestDist = dist; bestIdx = pi; }
+      });
+    });
+    if (bestIdx >= 0) {
+      state.djPaths.splice(bestIdx, 1);
+      state.selectedDjIdx = -1;
+      drawAll();
+      return;
+    }
+  }
+});
 
 // Click-to-select notes on lanes canvas
 lnCanvas.addEventListener('click', (e) => {
