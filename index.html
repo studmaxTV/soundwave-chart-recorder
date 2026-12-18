@@ -1001,6 +1001,7 @@ Ctrl+Scrl Zoom
 Shift+Click  Set loop end
 Alt+Click    Set loop start
 Click note   Select it
+Drag note    Move it in time
 Right-click  Instantly delete note under cursor
 Delete       Remove selected note/path
 Delete       (or notes in loop region)</pre>
@@ -1098,17 +1099,12 @@ lnCanvas.addEventListener('contextmenu', (e) => {
   }
 });
 
-// Click-to-select notes on lanes canvas
-lnCanvas.addEventListener('click', (e) => {
-  if (state.recording) return;
-  const rect = lnCanvas.getBoundingClientRect();
-  const mx = e.clientX - rect.left;
-  const my = e.clientY - rect.top;
-  const w = rect.width;
-  const h = rect.height;
+// Click-to-select and drag-to-move notes on lanes canvas
+let dragState = null;
+
+function hitTestNote(mx, my, w, h) {
   const viewStart = state.scrollX;
   const viewDur = state.duration / state.zoom;
-
   const djVisible = state.mode === 'dj' || state.mode === 'both';
   const drumVisible = state.mode === 'drums' || state.mode === 'both';
   const djH = djVisible ? 80 : 0;
@@ -1119,19 +1115,14 @@ lnCanvas.addEventListener('click', (e) => {
     const clickLane = Math.floor(my / laneH);
     const laneKeys = ['A','S','D'];
     const clickKey = laneKeys[clickLane];
-    let bestIdx = -1, bestDist = 12;
+    let bestIdx = -1, bestDist = 15;
     state.drumNotes.forEach((note, i) => {
       if (note.key !== clickKey) return;
       const nx = (note.time - viewStart) / viewDur * w;
       const dist = Math.abs(nx - mx);
       if (dist < bestDist) { bestDist = dist; bestIdx = i; }
     });
-    if (bestIdx >= 0) {
-      state.selectedNoteIdx = bestIdx;
-      state.selectedDjIdx = -1;
-      drawAll();
-      return;
-    }
+    if (bestIdx >= 0) return { type: 'drum', idx: bestIdx };
   }
 
   if (djVisible && my >= drumH) {
@@ -1139,23 +1130,77 @@ lnCanvas.addEventListener('click', (e) => {
     state.djPaths.forEach((path, pi) => {
       const pts = smoothDjPath(path.points, state.smoothAmount);
       pts.forEach(pt => {
-        const px = (pt.time - viewStart) / viewDur * w;
+        const px2 = (pt.time - viewStart) / viewDur * w;
         const py = drumH + (1 - pt.x) * djH;
-        const dist = Math.hypot(px - mx, py - my);
+        const dist = Math.hypot(px2 - mx, py - my);
         if (dist < bestDist) { bestDist = dist; bestIdx = pi; }
       });
     });
-    if (bestIdx >= 0) {
-      state.selectedDjIdx = bestIdx;
-      state.selectedNoteIdx = -1;
-      drawAll();
-      return;
-    }
+    if (bestIdx >= 0) return { type: 'dj', idx: bestIdx };
   }
+  return null;
+}
 
-  state.selectedNoteIdx = -1;
-  state.selectedDjIdx = -1;
+lnCanvas.addEventListener('mousedown', (e) => {
+  if (e.button !== 0 || state.recording) return;
+  const rect = lnCanvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  const hit = hitTestNote(mx, my, rect.width, rect.height);
+
+  if (hit) {
+    if (hit.type === 'drum') {
+      state.selectedNoteIdx = hit.idx;
+      state.selectedDjIdx = -1;
+    } else {
+      state.selectedDjIdx = hit.idx;
+      state.selectedNoteIdx = -1;
+    }
+    dragState = { hit, startX: mx, startTime: hit.type === 'drum' ? state.drumNotes[hit.idx].time : state.djPaths[hit.idx].startTime, moved: false };
+    drawAll();
+  } else {
+    state.selectedNoteIdx = -1;
+    state.selectedDjIdx = -1;
+    dragState = null;
+    drawAll();
+  }
+});
+
+document.addEventListener('mousemove', (e) => {
+  if (!dragState) return;
+  const rect = lnCanvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const dx = mx - dragState.startX;
+  if (Math.abs(dx) < 3 && !dragState.moved) return;
+  dragState.moved = true;
+
+  const viewDur = state.duration / state.zoom;
+  const timeDelta = (dx / rect.width) * viewDur;
+  const newTime = clamp(dragState.startTime + timeDelta, 0, state.duration);
+  const snapped = snapToBeat(newTime);
+
+  if (dragState.hit.type === 'drum') {
+    const note = state.drumNotes[dragState.hit.idx];
+    note.time = snapped;
+    const bp = beatPosition(snapped);
+    note.bar = bp.bar;
+    note.beat = bp.beat;
+    note.beatPosition = bp.totalBeats;
+  } else {
+    const path = state.djPaths[dragState.hit.idx];
+    const offset = snapped - path.startTime;
+    path.startTime += offset;
+    path.endTime += offset;
+    path.points.forEach(pt => { pt.time += offset; });
+    dragState.startTime = path.startTime;
+    dragState.startX = mx;
+  }
   drawAll();
+});
+
+document.addEventListener('mouseup', (e) => {
+  if (e.button !== 0) return;
+  dragState = null;
 });
 
 window.addEventListener('resize', drawAll);
